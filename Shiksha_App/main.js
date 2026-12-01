@@ -6,33 +6,111 @@ const os = require('os');
 const crypto = require('crypto');
 
 // ==============================================================================
-// PERSISTENT STORAGE PATH RESOLUTION
-// Dedicated persistent storage folder: Documents/MDConvent_SMS/
+// PERSISTENT STORAGE PATH RESOLUTION & SAFE LEGACY MIGRATION
+// Dedicated persistent storage folder: Documents/SHIKSHA/
 //   - school_data.json   (Live persistent database)
+//   - auth.json          (Offline authentication credentials)
 //   - backups/           (Automatically managed timestamped backups)
 //   - Student_Photos/    (Optional student photograph storage)
 // ==============================================================================
+function sha256FileSync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const data = fs.readFileSync(filePath);
+  hash.update(data);
+  return { size: data.length, sha256: hash.digest('hex') };
+}
+
+function copyFileVerifiedSync(srcPath, dstPath) {
+  const srcInfo = sha256FileSync(srcPath);
+  const dstDir = path.dirname(dstPath);
+  if (!fs.existsSync(dstDir)) fs.mkdirSync(dstDir, { recursive: true });
+  const tempPath = `${dstPath}.mig.${process.pid}.${Date.now()}`;
+  fs.copyFileSync(srcPath, tempPath);
+  const tmpInfo = sha256FileSync(tempPath);
+  if (tmpInfo.size !== srcInfo.size || tmpInfo.sha256 !== srcInfo.sha256) {
+    try { fs.unlinkSync(tempPath); } catch (_) {}
+    throw new Error(`Migration verification failed for ${path.basename(srcPath)} (size/SHA-256 mismatch)`);
+  }
+  fs.renameSync(tempPath, dstPath);
+}
+
+function migrateDirectorySafeSync(srcDir, dstDir, relBase = '', conflicts = []) {
+  if (!fs.existsSync(srcDir)) return;
+  if (!fs.existsSync(dstDir)) fs.mkdirSync(dstDir, { recursive: true });
+
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.endsWith('.tmp') || entry.name.includes('.mig.')) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    const relPath = relBase ? path.join(relBase, entry.name) : entry.name;
+
+    if (entry.isDirectory()) {
+      migrateDirectorySafeSync(srcPath, dstPath, relPath, conflicts);
+    } else if (entry.isFile()) {
+      if (!fs.existsSync(dstPath)) {
+        copyFileVerifiedSync(srcPath, dstPath);
+      } else {
+        // Never overwrite existing SHIKSHA files blindly; compare size & SHA-256
+        const srcInfo = sha256FileSync(srcPath);
+        const dstInfo = sha256FileSync(dstPath);
+        if (srcInfo.size !== dstInfo.size || srcInfo.sha256 !== dstInfo.sha256) {
+          conflicts.push({
+            file: relPath,
+            legacyPath: srcPath,
+            targetPath: dstPath,
+            legacySize: srcInfo.size,
+            legacySha256: srcInfo.sha256,
+            targetSize: dstInfo.size,
+            targetSha256: dstInfo.sha256,
+            detectedAt: new Date().toISOString()
+          });
+        }
+      }
+    }
+  }
+}
+
 function resolveStoragePaths() {
   const docs = app.getPath('documents');
-  const primaryDir = path.join(docs, 'MDConvent_SMS');
-  const fallbackDir = process.env.USERPROFILE 
-    ? path.join(process.env.USERPROFILE, 'Documents', 'MDConvent_SMS') 
+  const targetDir = path.join(docs, 'SHIKSHA');
+  const legacyPrimary = path.join(docs, 'MDConvent_SMS');
+  const legacyFallback = process.env.USERPROFILE
+    ? path.join(process.env.USERPROFILE, 'Documents', 'MDConvent_SMS')
     : null;
 
-  let chosenPath = primaryDir;
-  if (!fs.existsSync(path.join(primaryDir, 'school_data.json')) && fallbackDir && fs.existsSync(path.join(fallbackDir, 'school_data.json'))) {
-    chosenPath = fallbackDir;
+  const legacyDir = fs.existsSync(legacyPrimary)
+    ? legacyPrimary
+    : (legacyFallback && fs.existsSync(legacyFallback) ? legacyFallback : null);
+
+  if (legacyDir) {
+    try {
+      const conflicts = [];
+      migrateDirectorySafeSync(legacyDir, targetDir, '', conflicts);
+      if (conflicts.length > 0) {
+        console.warn('[Storage Migration] Conflicts detected (kept existing SHIKSHA files untouched):', conflicts.map(c => c.file));
+        try {
+          fs.writeFileSync(
+            path.join(targetDir, 'migration_conflicts.json'),
+            JSON.stringify({ legacyDir, targetDir, conflicts }, null, 2),
+            'utf8'
+          );
+        } catch (_) {}
+      }
+    } catch (err) {
+      console.error('[Storage Migration] Safe migration error:', err.message);
+    }
   }
 
-  const dataFilePath = path.join(chosenPath, 'school_data.json');
-  const backupsDir = path.join(chosenPath, 'backups');
-  const photosDir = path.join(chosenPath, 'Student_Photos');
+  const dataFilePath = path.join(targetDir, 'school_data.json');
+  const backupsDir = path.join(targetDir, 'backups');
+  const photosDir = path.join(targetDir, 'Student_Photos');
 
-  if (!fs.existsSync(chosenPath)) fs.mkdirSync(chosenPath, { recursive: true });
+  if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
   if (!fs.existsSync(backupsDir)) fs.mkdirSync(backupsDir, { recursive: true });
   if (!fs.existsSync(photosDir)) fs.mkdirSync(photosDir, { recursive: true });
 
-  return { userDataPath: chosenPath, dataFilePath, backupsDir, photosDir };
+  return { userDataPath: targetDir, dataFilePath, backupsDir, photosDir };
 }
 
 const { userDataPath, dataFilePath, backupsDir, photosDir } = resolveStoragePaths();
@@ -429,7 +507,7 @@ ipcMain.handle('auth-change-password', async (e, { currentPassword, newPassword,
 // ==============================================================================
 
 // Load data with integrity protection and in-memory cache acceleration
-ipcMain.handle('load-data', async () => {
+ipcMain.handle('load-data', authManager.requireAuth(async () => {
   try {
     if (fs.existsSync(dataFilePath)) {
       let parsed = null;
@@ -468,7 +546,7 @@ ipcMain.handle('load-data', async () => {
       // STOP & REPORT per Requirement 6: Do not silently restore or create empty db
       return {
         error: 'DATABASE_MISSING',
-        message: 'The live database file school_data.json is missing in Documents/MDConvent_SMS, but automatically managed backups were found in the backups folder.',
+        message: 'The live database file school_data.json is missing in Documents/SHIKSHA, but automatically managed backups were found in the backups folder.',
         hasBackups: true,
         hasValidBackups: available.some(b => b.isValid),
         availableBackups: available
@@ -489,10 +567,10 @@ ipcMain.handle('load-data', async () => {
     } catch(_) {}
     return { error: 'CORRUPTED_DATA', message: e.message };
   }
-});
+}));
 
 // Asynchronous atomic save with payload validation, concurrency queue, and scheduled backup
-ipcMain.handle('save-data', async (e, data) => {
+ipcMain.handle('save-data', authManager.requireAuth(async (e, data) => {
   try {
     if (!isValidDatabasePayload(data)) {
       return { success: false, error: 'Invalid data payload: missing required students or settings structure' };
@@ -526,7 +604,7 @@ ipcMain.handle('save-data', async (e, data) => {
     console.error('Failed to save data:', e);
     return { success: false, error: e.message };
   }
-});
+}));
 
 // Manual file dialog backup (User export)
 ipcMain.handle('backup-data', async (e, data) => {

@@ -84,6 +84,24 @@ function createAuthManager(options = {}) {
         const raw = fs.readFileSync(authFilePath, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && Array.isArray(parsed.users) && parsed.users.length > 0) {
+          let needsSync = false;
+          for (const u of parsed.users) {
+            if (
+              u &&
+              typeof u.username === 'string' &&
+              u.username.toLowerCase() === INITIAL_ADMIN_USERNAME &&
+              u.passwordSalt &&
+              u.passwordHash &&
+              verifyPassword(INITIAL_ADMIN_TEMP_PASSWORD, u.passwordSalt, u.passwordHash) &&
+              u.mustChangePassword !== true
+            ) {
+              u.mustChangePassword = true;
+              needsSync = true;
+            }
+          }
+          if (needsSync) {
+            saveAuthData(parsed);
+          }
           return parsed;
         }
       }
@@ -265,6 +283,10 @@ function createAuthManager(options = {}) {
       if (!isAuthenticated()) {
         console.warn('[Security] Unauthorized IPC call blocked:', event?.channel || 'unknown');
         throw new Error('Authentication required: Access denied.');
+      }
+      if (activeSession && activeSession.mustChangePassword) {
+        console.warn('[Security] IPC call blocked until initial password is changed:', event?.channel || 'unknown');
+        throw new Error('Password change required before accessing application data.');
       }
       return handler(event, ...args);
     };

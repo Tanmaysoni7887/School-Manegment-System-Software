@@ -1215,7 +1215,7 @@ async function loadDB() {
       setSS('error');
       console.error('CRITICAL: Corrupted data file detected:', d.message);
       toast('CRITICAL ERROR: Data file is corrupted. Auto-save disabled to prevent data loss!', 'error', 10000);
-      alert('CRITICAL DATA ERROR:\n\nThe school database file is corrupted and could not be loaded.\nAuto-save has been disabled to prevent data loss.\nPlease restore from a valid backup in Documents/MDConvent_SMS/backups/.');
+      alert('CRITICAL DATA ERROR:\n\nThe school database file is corrupted and could not be loaded.\nAuto-save has been disabled to prevent data loss.\nPlease restore from a valid backup in Documents/SHIKSHA/backups/.');
       return;
     }
     if (d && d.error === 'INVALID_DATABASE') {
@@ -1223,7 +1223,7 @@ async function loadDB() {
       setSS('error');
       console.error('CRITICAL: Invalid database structure:', d.message);
       toast('CRITICAL ERROR: Database file has invalid structure. Auto-save disabled!', 'error', 10000);
-      alert('CRITICAL DATA ERROR:\n\nThe database file school_data.json has an invalid format or missing required structures.\nAuto-save has been disabled to protect your files.\nPlease verify your database file in Documents/MDConvent_SMS/.');
+      alert('CRITICAL DATA ERROR:\n\nThe database file school_data.json has an invalid format or missing required structures.\nAuto-save has been disabled to protect your files.\nPlease verify your database file in Documents/SHIKSHA/.');
       return;
     }
     if (d && d.error === 'DATABASE_MISSING') {
@@ -1581,7 +1581,7 @@ function showMissingDatabaseRecoveryScreen(backupsList, hasValid) {
   if (!backupsList || backupsList.length === 0) {
     container.innerHTML = `
       <div style="background:#fff3cd;border:1px solid #ffeeba;padding:14px;border-radius:8px;color:#856404;font-size:13px">
-        No backups were found in the <code>backups/</code> folder. Please place a valid backup or database file in <code>Documents/MDConvent_SMS/</code> or use the browse option below.
+        No backups were found in the <code>backups/</code> folder. Please place a valid backup or database file in <code>Documents/SHIKSHA/</code> or use the browse option below.
       </div>`;
     openM('modalDatabaseRecovery');
     return;
@@ -1589,7 +1589,7 @@ function showMissingDatabaseRecoveryScreen(backupsList, hasValid) {
 
   let html = `
     <div style="font-size:12.5px;font-weight:600;color:var(--txt);margin-bottom:4px">
-      Available Backups in <code>Documents/MDConvent_SMS/backups/</code> (${backupsList.length}):
+      Available Backups in <code>Documents/SHIKSHA/backups/</code> (${backupsList.length}):
     </div>
     <div style="display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto;padding-right:4px">`;
 
@@ -2951,7 +2951,7 @@ function renderCollectedTable() {
           </select>
         </div>
       </div>
-      <div style="display:flex;align-items:center;gap:6px">
+      <div id="colPaginationControls" style="display:${totalPages > 1 ? 'flex' : 'none'};align-items:center;gap:6px">
         <button class="btn bo bsm" onclick="goToCollectedPage(1)" ${curPage === 1 ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''} title="First Page">⏮ First</button>
         <button class="btn bo bsm" onclick="goToCollectedPage(${curPage - 1})" ${curPage === 1 ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''} title="Previous Page">◀ Prev</button>
         <span style="font-weight:600;padding:0 6px">Page ${curPage} of ${totalPages}</span>
@@ -3610,6 +3610,10 @@ function updateStudentsPaginationUI(startIdx, endIdx, total) {
   const btnNext = document.getElementById('stBtnNext');
   const btnLast = document.getElementById('stBtnLast');
   const selEl = document.getElementById('stPageSizeSel');
+  const controlsEl = document.getElementById('stPaginationControls');
+  if (controlsEl) {
+    controlsEl.style.display = (stTotalPages > 1) ? 'flex' : 'none';
+  }
 
   if (infoEl) {
     if (total === 0) infoEl.textContent = 'No records found';
@@ -19361,6 +19365,8 @@ function startLockoutCountdown(seconds) {
   }, 1000);
 }
 
+let _pendingFirstLoginUser = null;
+
 async function handleAdminLogin(event) {
   if (event) event.preventDefault();
   clearLoginError();
@@ -19387,13 +19393,19 @@ async function handleAdminLogin(event) {
     if (window.electronAPI && window.electronAPI.authLogin) {
       const res = await window.electronAPI.authLogin({ username, password });
       if (res && res.success) {
-        // Switch view immediately to dashboard!
-        setAppAuthState(true, res.user);
-
         // Reset button for next session
         if (btn) btn.disabled = false;
         if (spinner) spinner.style.display = 'none';
         if (btnText) btnText.textContent = '➔ Sign In';
+
+        if (res.user && res.user.mustChangePassword) {
+          _pendingFirstLoginUser = res.user;
+          showFirstLoginPasswordModal();
+          return;
+        }
+
+        // Switch view immediately to dashboard when password change is not required
+        setAppAuthState(true, res.user);
 
         // Load data asynchronously if not already loaded
         if (!_hasLoadedDashboardData) {
@@ -19408,10 +19420,6 @@ async function handleAdminLogin(event) {
           }
         } else {
           renderDB();
-        }
-
-        if (res.user && res.user.mustChangePassword) {
-          showFirstLoginPasswordModal();
         }
       } else {
         if (btn) btn.disabled = false;
@@ -19478,10 +19486,12 @@ async function checkAuthAndEnforcePasswordChange() {
       setAppAuthState(false);
       return;
     }
-    setAppAuthState(true, status.user);
     if (status.mustChangePassword) {
+      _pendingFirstLoginUser = status.user;
       showFirstLoginPasswordModal();
+      return;
     }
+    setAppAuthState(true, status.user);
   } catch (err) {
     console.warn('Auth status check error:', err);
   }
@@ -19527,10 +19537,18 @@ function showFirstLoginPasswordModal() {
     const subEl = document.getElementById('flSubtitle');
     const closeBtn = document.getElementById('flCloseBtn');
     const cancelBtn = document.getElementById('flCancelBtn');
+    const errBox = document.getElementById('flErrorBox');
+    const cp = document.getElementById('flCurrentPwd');
+    const np = document.getElementById('flNewPwd');
+    const rp = document.getElementById('flConfirmPwd');
     if (titleEl) titleEl.textContent = 'Set your own password';
     if (subEl) subEl.textContent = 'This account still uses the starting password. Choose a new one before you continue.';
     if (closeBtn) closeBtn.style.display = 'none';
     if (cancelBtn) cancelBtn.style.display = 'none';
+    if (errBox) errBox.style.display = 'none';
+    if (cp) cp.value = '';
+    if (np) np.value = '';
+    if (rp) rp.value = '';
     overlay.style.display = 'flex';
     setTimeout(() => {
       document.getElementById('flCurrentPwd')?.focus();
@@ -19592,6 +19610,28 @@ async function handleFirstLoginPasswordChange(event) {
       submitBtn.textContent = 'Save password';
       const overlay = document.getElementById('firstLoginOverlay');
       if (overlay) overlay.style.display = 'none';
+
+      if (!_isAppAuthenticated) {
+        const userToLoad = _pendingFirstLoginUser
+          ? { ..._pendingFirstLoginUser, mustChangePassword: false }
+          : { username: 'admin', role: 'admin', mustChangePassword: false };
+        _pendingFirstLoginUser = null;
+        setAppAuthState(true, userToLoad);
+        if (!_hasLoadedDashboardData) {
+          try {
+            await loadDB();
+            fillDDs();
+            renderDB();
+            _hasLoadedDashboardData = true;
+          } catch (dbErr) {
+            console.error('Failed to load dashboard data:', dbErr);
+            alert('Error loading school database: ' + dbErr.message);
+          }
+        } else {
+          renderDB();
+        }
+      }
+
       if (typeof toast === 'function') {
         toast('Password updated successfully!', 'success');
       }
@@ -19681,14 +19721,17 @@ async function init() {
   }
 
   if (status && status.isAuthenticated) {
+    if (status.mustChangePassword) {
+      _pendingFirstLoginUser = status.user;
+      setAppAuthState(false);
+      showFirstLoginPasswordModal();
+      return;
+    }
     setAppAuthState(true, status.user);
     await loadDB();
     fillDDs();
     renderDB();
     _hasLoadedDashboardData = true;
-    if (status.mustChangePassword) {
-      showFirstLoginPasswordModal();
-    }
   } else {
     // Unauthenticated: present Login View immediately!
     setAppAuthState(false);
